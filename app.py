@@ -14,10 +14,14 @@ from matplotlib.backends.backend_pdf import PdfPages
 from matplotlib.figure import Figure
 from matplotlib.lines import Line2D
 
+from modules import clinical_recommendations as rec_engine
+from modules.clinical_recommendations import render_clinical_recommendations_page
+from modules.pregnancy_monitoring import render_pregnancy_progress_page
+
 warnings.filterwarnings("ignore")
 
 
-def create_pdf_report(title, sections):
+def create_pdf_report(title, sections, generated_at=None):
     buffer = BytesIO()
     report_pages = []
     for section_title, rows in sections:
@@ -37,24 +41,35 @@ def create_pdf_report(title, sections):
                 )
                 line_count = wrapped_lines * 1.35
             if page_items and used_lines + line_count > 34:
-                _save_pdf_page(pdf, title, page_items)
+                _save_pdf_page(pdf, title, page_items, generated_at)
                 page_items = []
                 used_lines = 0.0
             page_items.append(item)
             used_lines += line_count
         if page_items:
-            _save_pdf_page(pdf, title, page_items)
+            _save_pdf_page(pdf, title, page_items, generated_at)
 
     return buffer.getvalue()
 
 
-def _save_pdf_page(pdf, title, items):
+def _now_stamp():
+    return datetime.now().astimezone().strftime('%Y-%m-%d %H:%M %Z')
+
+
+@st.cache_data(show_spinner=False, max_entries=16)
+def _cached_pdf_report(title, sections, generated_at):
+    """PDF building (matplotlib text layout) is the slowest part of a rerun, and Streamlit re-runs the whole
+    script on every interaction. Cache it per report so it is built once, not on every rerun."""
+    return create_pdf_report(title, sections, generated_at)
+
+
+def _save_pdf_page(pdf, title, items, generated_at=None):
     figure = Figure(figsize=(8.27, 11.69), facecolor="white")
     figure.text(0.08, 0.95, title, fontsize=19, weight="bold", color="#9D174D")
     figure.text(
         0.08,
         0.925,
-        f"Generated {datetime.now().astimezone().strftime('%Y-%m-%d %H:%M %Z')}",
+        f"Generated {generated_at or _now_stamp()}",
         fontsize=8,
         color="#6B7280",
     )
@@ -366,12 +381,28 @@ section[data-testid="stSidebar"] > div {
 """, unsafe_allow_html=True)
 
 # LOAD MODELS
+def _single_thread_inference(model):
+    """The saved models were fitted with n_jobs=-1. For one-row predictions (and SHAP's small batches) that only
+    adds thread start-up cost (~4x slower). Predictions are unchanged; this affects speed only."""
+    for part in [model, *getattr(model, "estimators_", [])]:
+        try:
+            if "n_jobs" in part.get_params(deep=False):
+                part.set_params(n_jobs=1)
+        except Exception:
+            pass
+    return model
+
+
 @st.cache_resource
 def load_models():
-    maternal_model  = pickle.load(open("model/finalized_maternal_model_v12.sav", "rb"))
-    maternal_scaler = pickle.load(open("model/maternal_scaler_v12.sav", "rb"))
-    fetal_model     = pickle.load(open("model/finalized_fetal_model_v1.sav", "rb"))
-    fetal_scaler    = pickle.load(open("model/fetal_scaler_v1.sav", "rb"))
+    def _load(path):
+        with open(path, "rb") as f:
+            return pickle.load(f)
+
+    maternal_model  = _single_thread_inference(_load("model/finalized_maternal_model_v12.sav"))
+    maternal_scaler = _load("model/maternal_scaler_v12.sav")
+    fetal_model     = _single_thread_inference(_load("model/finalized_fetal_model_v1.sav"))
+    fetal_scaler    = _load("model/fetal_scaler_v1.sav")
     return maternal_model, maternal_scaler, fetal_model, fetal_scaler
 
 maternal_model, maternal_scaler, fetal_model, fetal_scaler = load_models()
@@ -477,6 +508,27 @@ def compute_fetal_shap(model, features_scaled):
     shap_values = explainer.shap_values(features_scaled, nsamples=100, silent=True)
     return shap_values
  
+def run_maternal_assessment(age, systolic_bp, diastolic_bp, bs, body_temp, heart_rate):
+    """Run the existing maternal pipeline (features -> scaler -> model -> SHAP) and return a
+    recommendation-engine context.  Used by Pregnancy Progress to assess a recorded visit."""
+    feats = engineer_maternal_features(age, systolic_bp, diastolic_bp, bs, body_temp, heart_rate)
+    scaled = maternal_scaler.transform(feats)
+    pred = int(maternal_model.predict(scaled)[0])
+    probs = maternal_model.predict_proba(scaled)[0]
+    ctx = rec_engine.make_context(
+        "maternal", pred, probs,
+        {"age": age, "systolic_bp": systolic_bp, "diastolic_bp": diastolic_bp, "glucose": bs,
+         "glucose_type": None, "body_temp": body_temp, "heart_rate": heart_rate})
+    try:
+        shap_vals = compute_maternal_shap(get_maternal_explainer(maternal_model), scaled)
+        ctx["contributions"] = rec_engine.shap_to_contributions(
+            shap_vals, rec_engine.MATERNAL_FEATURE_NAMES, pred,
+            dict(zip(rec_engine.MATERNAL_FEATURE_NAMES, feats[0])))
+    except Exception:
+        ctx["contributions"] = None
+    return ctx
+
+
 def render_shap_chart(shap_vals, feature_names, prediction_class, title, top_n=10):
     """
     Renders a horizontal bar chart of top SHAP feature contributions.
@@ -575,13 +627,13 @@ def render_prediction_report(report_key, report_title, file_name):
     )
     pdf_col.download_button(
         "📄 Download detailed PDF",
-        data=create_pdf_report(report_title, [
+        data=_cached_pdf_report(report_title, [
             ("Assessment summary", [
                 ("Classification", report["classification"]),
                 ("Model confidence", f'{report["confidence"]:.2f}%'),
             ]),
             ("Measurements", list(report["measurements"].items())),
-        ]),
+        ], report.get("generated_at")),
         file_name=file_name.rsplit(".", 1)[0] + ".pdf",
         mime="application/pdf",
         use_container_width=True,
@@ -605,8 +657,8 @@ with st.sidebar:
 
     selected = option_menu(
         menu_title=None,
-        options=["About", "Maternal Risk", "Fetal Health", "Lab Report", "System Performance Dashboard"],
-        icons=["house-heart", "person-heart", "heart-pulse", "clipboard2-pulse", "bar-chart"],
+        options=["About", "Maternal Risk", "Fetal Health", "Clinical Recommendations", "Pregnancy Progress", "Lab Report", "System Performance Dashboard"],
+        icons=["house-heart", "person-heart", "heart-pulse", "clipboard2-heart", "calendar2-heart", "clipboard2-pulse", "bar-chart"],
         default_index=0,
         styles={
             "container":         {"padding": "0", "background-color": "#FFFFFF"},
@@ -903,6 +955,7 @@ elif selected == "Maternal Risk":
 
     if submitted:
         st.session_state.pop("maternal_prediction_report", None)
+        st.session_state.pop(rec_engine.MATERNAL_KEY, None)
         try:
             features        = engineer_maternal_features(age, systolic_bp, diastolic_bp, bs, body_temp, heart_rate)
             features_scaled = maternal_scaler.transform(features)
@@ -910,9 +963,16 @@ elif selected == "Maternal Risk":
 
             probs = maternal_model.predict_proba(features_scaled)
             confidence = max(probs[0]) * 100
+            maternal_ctx = rec_engine.make_context(
+                "maternal", int(prediction), probs[0],
+                {"age": age, "systolic_bp": systolic_bp, "diastolic_bp": diastolic_bp, "glucose": bs,
+                 "glucose_type": None, "body_temp": body_temp, "heart_rate": heart_rate},
+                source="Maternal Risk page")
+            st.session_state[rec_engine.MATERNAL_KEY] = maternal_ctx
             st.session_state["maternal_prediction_report"] = {
                 "classification": ["Low Risk", "Mid Risk", "High Risk"][int(prediction)],
                 "confidence": confidence,
+                "generated_at": _now_stamp(),
                 "measurements": {
                     "Age (years)": age,
                     "Systolic BP (mmHg)": systolic_bp,
@@ -1005,9 +1065,13 @@ elif selected == "Maternal Risk":
                         title=f"Top 10 Feature Contributions — Predicted Class: {['Low Risk','Mid Risk','High Risk'][int(prediction)]}"
                     )
                     st.plotly_chart(fig_shap, use_container_width=True)
+                    maternal_ctx["contributions"] = rec_engine.shap_to_contributions(
+                        shap_vals, maternal_feature_names, int(prediction),
+                        dict(zip(maternal_feature_names, features[0])))
                 except Exception as shap_err:
                     st.info(f"SHAP explanation unavailable: {shap_err}")
  
+            st.info("➡️ Open **Clinical Recommendations** in the sidebar for explainable next-step guidance based on this result.")
             st.markdown("</div>", unsafe_allow_html=True)
 
         except Exception as e:
@@ -1073,6 +1137,7 @@ elif selected == "Fetal Health":
 
     if submitted_fetal:
         st.session_state.pop("fetal_prediction_report", None)
+        st.session_state.pop(rec_engine.FETAL_KEY, None)
         try:
             features        = engineer_fetal_features(
                 baseline, accels, fetal_mov, uterine_cont,
@@ -1087,9 +1152,15 @@ elif selected == "Fetal Health":
 
             probs = fetal_model.predict_proba(features_scaled)
             confidence = max(probs[0]) * 100
+            fetal_ctx = rec_engine.make_context(
+                "fetal", int(prediction), probs[0],
+                {"baseline": baseline, "severe_decel": severe_decel, "prolonged_decel": prolonged_decel},
+                source="Fetal Health page")
+            st.session_state[rec_engine.FETAL_KEY] = fetal_ctx
             st.session_state["fetal_prediction_report"] = {
                 "classification": ["Normal", "Suspect", "Pathological"][int(prediction)],
                 "confidence": confidence,
+                "generated_at": _now_stamp(),
                 "measurements": {
                     "Baseline FHR (bpm)": baseline,
                     "Accelerations": accels,
@@ -1206,9 +1277,13 @@ elif selected == "Fetal Health":
                         title=f"Top 10 Feature Contributions — Predicted Class: {['Normal','Suspect','Pathological'][prediction]}"
                     )
                     st.plotly_chart(fig_shap, use_container_width=True)
+                    fetal_ctx["contributions"] = rec_engine.shap_to_contributions(
+                        shap_vals, fetal_feature_names, int(prediction),
+                        dict(zip(fetal_feature_names, features[0])))
                 except Exception as shap_err:
                     st.info(f"SHAP explanation unavailable: {shap_err}")
 
+            st.info("➡️ Open **Clinical Recommendations** in the sidebar for explainable next-step guidance based on this result.")
             st.markdown("</div>", unsafe_allow_html=True)
 
         except Exception as e:
@@ -1219,6 +1294,16 @@ elif selected == "Fetal Health":
         "Fetal Health Assessment Report",
         "fetal_assessment_report.csv",
     )
+
+
+# PAGE: CLINICAL RECOMMENDATIONS
+elif selected == "Clinical Recommendations":
+    render_clinical_recommendations_page()
+
+
+# PAGE: PREGNANCY PROGRESS
+elif selected == "Pregnancy Progress":
+    render_pregnancy_progress_page(maternal_predictor=run_maternal_assessment)
 
 
 # PAGE: LAB REPORT
@@ -1320,6 +1405,7 @@ elif selected == "Lab Report":
                 "requested_by": requested_by.strip() or "Not provided",
                 "tests": entered_tests,
                 "notes": notes.strip(),
+                "generated_at": _now_stamp(),
             }
 
     report = st.session_state.get("lab_report")
@@ -1366,7 +1452,7 @@ elif selected == "Lab Report":
         )
         pdf_col.download_button(
             "📄 Download detailed PDF",
-            data=create_pdf_report("Prenatal Lab Report", [
+            data=_cached_pdf_report("Prenatal Lab Report", [
                 ("Patient and sample details", [
                     ("Patient", report["patient_name"]),
                     ("Patient / record ID", report["patient_id"]),
@@ -1386,7 +1472,7 @@ elif selected == "Lab Report":
                     for test in report["tests"]
                 ]),
                 ("Additional notes", [("Notes", report["notes"] or "None provided")]),
-            ]),
+            ], report.get("generated_at")),
             file_name=f"prenatal_lab_report_{report['collection_date']}.pdf",
             mime="application/pdf",
             use_container_width=True,
